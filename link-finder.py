@@ -7,18 +7,59 @@ import os
 
 # --- CONFIGURATION ---
 API_KEY = "YOUR_GEMINI_API_KEY"
-MODEL_NAME = "gemini-2.5-flash" # Updated to the model you found works
+MODEL_NAME = "gemini-2.5-flash" 
 
 INPUT_CSV = "Library URLs Internal Linking.csv"
-OUTPUT_CSV = "final_internal_linking_audit.csv"
+OUTPUT_CSV = "universal_linking_audit.csv"
 URL_COLUMN_NAME = "URL" 
 
 # THE TARGET URL
-TARGET_URL = "https://yourdomain.com/product-page-url" 
+TARGET_URL = "https://yourdomain.com/target-page" 
+
+# CHOOSE YOUR MODE: "PRODUCT", "BLOG", or "CASE_STUDY"
+TARGET_TYPE = "PRODUCT"
 
 # --- SETUP ---
 genai.configure(api_key=API_KEY)
 model = genai.GenerativeModel(MODEL_NAME)
+
+def get_prompts(mode):
+    """Returns the correct prompts based on the Target Type."""
+    
+    if mode == "PRODUCT":
+        profile_prompt = """
+        Analyze the text. Create a "Link Building Profile".
+        Format: PRODUCT_NAME, CORE_PROBLEM_SOLVED, KEY_FEATURES.
+        """
+        analysis_instruction = """
+        TASK: Find sections where the content discusses a PROBLEM that this product solves, or a FEATURE this product offers.
+        GOAL: Drive commercial intent.
+        Example Match: "It's hard to track data." -> Link "track data" to the Analytics Dashboard product.
+        """
+        
+    elif mode == "BLOG":
+        profile_prompt = """
+        Analyze the text. Create a "Content Profile".
+        Format: CORE_TOPIC, KEY_CONCEPTS_DEFINED, TARGET_AUDIENCE.
+        """
+        analysis_instruction = """
+        TASK: Find sections where the CORE TOPIC is mentioned as a concept or noun, but not explained in depth.
+        GOAL: Create "Learn More" / Hub-and-Spoke links.
+        Example Match: "You need a strong SEO strategy." -> Link "SEO strategy" to the "How to build an SEO Strategy" guide.
+        """
+        
+    elif mode == "CASE_STUDY":
+        profile_prompt = """
+        Analyze the text. Create a "Proof Profile".
+        Format: CLIENT_INDUSTRY, MAIN_RESULT_ACHIEVED, STRATEGY_USED.
+        """
+        analysis_instruction = """
+        TASK: Find generic claims or promises of success that need specific proof.
+        GOAL: specific "Proof" / Validation links.
+        Example Match: "This strategy increases revenue." -> Link "increases revenue" to the Case Study showing 300% growth.
+        """
+    
+    return profile_prompt, analysis_instruction
 
 def get_main_content_and_check_links(url, target_url):
     """
@@ -34,83 +75,72 @@ def get_main_content_and_check_links(url, target_url):
         
         soup = BeautifulSoup(response.text, 'html.parser')
         
-        # --- STEP 1: AGGRESSIVE CLEANING (Remove Noise) ---
-        # Remove standard noise tags immediately
+        # --- CLEANING ---
         for element in soup(["script", "style", "nav", "footer", "header", "aside", "form", "noscript", "iframe"]):
             element.extract()
             
-        # Remove elements by class name (common footer/sidebar labels)
         garbage_classes = ['sidebar', 'widget', 'menu', 'nav', 'footer', 'copyright', 'related', 'share', 'ad-container']
         for tag in soup.find_all(True, {"class": True}):
-            # Check if any class matches our garbage list
             css_classes = tag.get("class")
             if css_classes and any(garbage in str(c).lower() for c in css_classes for garbage in garbage_classes):
                 tag.extract()
 
-        # --- STEP 2: ISOLATE MAIN CONTENT (The "Hunter" Logic) ---
-        # Try to find the specific container where articles usually live
+        # --- ISOLATE MAIN CONTENT ---
         main_content = None
-        
-        # Priority 1: Semantic HTML5 tags
-        if soup.find('main'):
-            main_content = soup.find('main')
-        elif soup.find('article'):
-            main_content = soup.find('article')
-        # Priority 2: Common WordPress/CMS Content IDs
-        elif soup.find(id='content'):
-            main_content = soup.find(id='content')
-        elif soup.find(class_='entry-content'):
-            main_content = soup.find(class_='entry-content')
-        else:
-            # Fallback: Use the cleaned body (since we already stripped nav/footer above)
-            main_content = soup.body
+        if soup.find('main'): main_content = soup.find('main')
+        elif soup.find('article'): main_content = soup.find('article')
+        elif soup.find(id='content'): main_content = soup.find(id='content')
+        elif soup.find(class_='entry-content'): main_content = soup.find(class_='entry-content')
+        else: main_content = soup.body
 
-        if not main_content:
-            return None # Page is empty or weird
+        if not main_content: return None
 
-        # --- STEP 3: CHECK FOR EXISTING LINKS (Strictly in Main Content) ---
-        # Now we search for the link ONLY within 'main_content'
+        # --- CHECK EXISTING LINKS ---
         existing_links = main_content.find_all('a', href=True)
         for link in existing_links:
             if target_url in link['href']:
                 return "ALREADY_LINKED"
 
-        # --- STEP 4: RETURN TEXT ---
+        # --- RETURN TEXT ---
         text = main_content.get_text(separator=' ')
-        
-        # Clean whitespace
         lines = (line.strip() for line in text.splitlines())
         chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
         text = '\n'.join(chunk for chunk in chunks if chunk)
         
         return text[:15000] 
         
-    except Exception as e:
-        # print(f"Error: {e}") 
+    except Exception:
         return None
 
-def generate_target_profile(target_text):
-    print("   ...Analyzing target page...")
+def generate_target_profile(target_text, prompt_instruction):
+    print("   ...Profiling Target URL...")
     prompt = f"""
-    Create a short "Link Building Profile" for this text.
-    Format: PRODUCT_NAME, KEY_TOPICS, DESCRIPTION.
-    TEXT: {target_text[:10000]}
+    {prompt_instruction}
+    
+    TEXT TO ANALYZE:
+    {target_text[:10000]}
     """
     response = model.generate_content(prompt)
     return response.text.strip()
 
-def analyze_for_links(article_text, target_profile):
+def analyze_for_links(article_text, target_profile, analysis_instruction):
     prompt = f"""
-    You are an SEO specialist.
-    TARGET PROFILE: {target_profile}
+    You are an SEO Internal Linking Specialist.
     
-    TASK: Scan the ARTICLE TEXT. Find sections HIGHLY relevant to the target product.
+    TARGET PROFILE:
+    ---
+    {target_profile}
+    ---
+    
+    {analysis_instruction}
+    
     CRITERIA:
-    - Ignore sections that already mention the product.
-    - Return "NO_OPPORTUNITY" if relevance is not High.
+    - Only report opportunities that are a "High" match.
+    - If the relevance is Medium, Low, or unrelated, return "NO_OPPORTUNITY".
+    - Do NOT suggest links if the text is already linking to something else.
     
-    Return 1-3 opportunities:
-    Relevance: High | Context: "..." | Suggested Anchor: "..."
+    Return 1-3 opportunities in this format:
+    Relevance: High | Context: "...sentence from article..." | Suggested Anchor: "anchor text"
     
     ARTICLE TEXT:
     {article_text}
@@ -122,19 +152,21 @@ def analyze_for_links(article_text, target_profile):
         return "API_ERROR"
 
 # --- MAIN EXECUTION ---
-print(f"--- STARTING AUDIT ---")
+print(f"--- STARTING AUDIT: MODE = {TARGET_TYPE} ---")
 
-# 1. Get Target Profile
-# We use 'IGNORE_SELF' logic implicitly by just grabbing text
+# 1. Get Prompts
+prof_prompt, analyze_prompt = get_prompts(TARGET_TYPE)
+
+# 2. Profile the Target
 target_text_raw = get_main_content_and_check_links(TARGET_URL, "IGNORE_SELF")
 if not target_text_raw:
     print("Error: Could not read Target URL.")
     exit()
 
-target_profile = generate_target_profile(target_text_raw)
+target_profile = generate_target_profile(target_text_raw, prof_prompt)
 print(f"Target Profile: Loaded.\n")
 
-# 2. Process URLs
+# 3. Analyze List
 df = pd.read_csv(INPUT_CSV)
 urls = df[URL_COLUMN_NAME].tolist()
 results = []
@@ -142,15 +174,14 @@ results = []
 for i, url in enumerate(urls):
     print(f"[{i+1}/{len(urls)}] Checking: {url}", end="\r")
     
-    # This now runs the NEW cleaner logic
     article_text = get_main_content_and_check_links(url, TARGET_URL)
     
     if article_text == "ALREADY_LINKED":
-        # It skips silently (optional: print "Skipping - Linked in Body")
         continue 
         
     if article_text and len(article_text) > 300:
-        analysis = analyze_for_links(article_text, target_profile)
+        # Pass the dynamic prompt instruction here
+        analysis = analyze_for_links(article_text, target_profile, analyze_prompt)
         
         if "High" in analysis and "NO_OPPORTUNITY" not in analysis:
             print(f"\n   >>> MATCH FOUND! Saving {url}")
